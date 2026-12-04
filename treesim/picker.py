@@ -128,6 +128,10 @@ class AutoPicker:
     GRASP_R = 0.042               # TCP-to-centre distance that counts as grasped
     RETRACT = 0.32                # pull-back distance [m]
     FINGER_OPEN, FINGER_CLOSED = 0.04, 0.016
+    DROP_SETTLE_S = 0.35          # continuously inside and nearly stationary
+    DROP_TIMEOUT_S = 2.5          # maximum time after commanding release
+    DROP_SETTLE_SPEED = 0.04      # bucket-relative speed [m/s]
+    BUCKET_CONTACT_SLOP = 0.003   # tolerate small solver penetration [m]
     STALL_FRAMES = 55             # no progress for this long -> recover early
                                   # (applies to the ARM reach/grasp watchdogs
                                   # too: a wedged gripper fails in ~0.9 s)
@@ -165,8 +169,9 @@ class AutoPicker:
         for s, b in enumerate(tm.model.shape_body.numpy()):
             first_shape.setdefault(int(b), int(s))
         ssc = tm.model.shape_scale.numpy()
-        grown = np.array([ssc[first_shape[int(b)]][0] >= 0.015
-                          for b in env_bodies], dtype=bool)
+        radii = np.array([ssc[first_shape[int(b)]][0] for b in env_bodies])
+        grown = radii >= 0.015
+        self._apple_radii = dict(zip(env_bodies[grown], radii[grown]))
         self._apple_idx = env_bodies[grown]            # body ids (this env)
         self._apple_glob = (e0 + np.where(grown)[0])   # global apple indices
         # canopy-zone reference frame (per-env), for the paper's inner/outer x
@@ -205,7 +210,6 @@ class AutoPicker:
         self._frame = 0
         self._track: list = []         # persistence tracks [pos, hits, age]
         self._scan_dir = 1.0
-        self._drop_wait = 0
         self._best_dist = None         # progress watchdog: best goal distance so far
         self._stall = 0
         self._orbits = 0               # orbit recoveries used on the current target
@@ -687,7 +691,7 @@ class AutoPicker:
             self._retract_from = self._target.copy()
             self._retract_dist = 0.0
             if self.met is not None:
-                self.met.pick_event("grasp")
+                self.met.pick_event("grasp", fruit_id=gj)
                 self.met.count("grasps")
             self._goto("PULL")
         elif self._stalled(tcp_d) or self._t_state > 240:
@@ -722,8 +726,7 @@ class AutoPicker:
     def _st_transport(self):
         base, bq = self._chassis_pose()
         over = base + _rot(bq, np.array([_robot._BUCKET_CENTER_X, 0.0,
-                                         _robot._CHASSIS_Z + _robot._CHASSIS[2]
-                                         + _robot._BUCKET_WALL_H + 0.11]))
+                                         _robot._BUCKET_RIM_Z + 0.11]))
         if self._t_state % 15 == 1:
             q, err = self._ik_to(over)
             self._set_arm(q)
@@ -744,14 +747,32 @@ class AutoPicker:
         if self._t_state == 1:
             self.apples.release(self._target_apple)
             self._fingers(self.FINGER_OPEN)
-        if self._t_state < 60:
-            return
+            self._settled_time = 0.0
+            self._previous_drop_position = None
+
         base, bq = self._chassis_pose()
-        apw = self._bq()[int(self.tm.apple_bodies[self._target_apple]), :3]
-        loc = _inv_xform(base, bq, apw)
-        placed = (abs(loc[0] - _robot._BUCKET_CENTER_X) < _robot._BUCKET_HALF + 0.02
-                  and abs(loc[1]) < _robot._BUCKET_HALF + 0.02
-                  and _robot._CHASSIS_Z < loc[2] < _robot._CHASSIS_Z + 0.6)
+        body = int(self.tm.apple_bodies[self._target_apple])
+        loc = _inv_xform(base, bq, self._bq()[body, :3])
+        radius = self._apple_radii[body]
+        slop = self.BUCKET_CONTACT_SLOP
+        inside = (
+            abs(loc[0] - _robot._BUCKET_CENTER_X) + radius <= _robot._BUCKET_HALF + slop
+            and abs(loc[1]) + radius <= _robot._BUCKET_HALF + slop
+            and _robot._BUCKET_FLOOR_Z - slop <= loc[2] - radius
+            and loc[2] + radius <= _robot._BUCKET_RIM_Z
+        )
+        # Differentiate positions in the basket frame so driving and turning
+        # the base do not make a settled fruit appear to move.
+        dt = self.sim.frame_dt
+        previous = self._previous_drop_position
+        stable = inside and previous is not None and (
+            np.linalg.norm(loc - previous) <= self.DROP_SETTLE_SPEED * dt
+        )
+        self._previous_drop_position = loc
+        self._settled_time = self._settled_time + dt if stable else 0.0
+        placed = self._settled_time >= self.DROP_SETTLE_S
+        if not placed and (self._t_state - 1) * dt < self.DROP_TIMEOUT_S:
+            return
         if self.met is not None:
             self.met.pick_end(placed, None if placed else "missed bucket")
             self.met.count("places" if placed else "missed_bucket")

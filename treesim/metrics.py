@@ -77,12 +77,14 @@ class Metrics:
             self._open_pick["max_pull_N"] = max(self._open_pick["max_pull_N"],
                                                 float(force_n))
 
-    def pick_event(self, what: str):
+    def pick_event(self, what: str, *, fruit_id: int | None = None):
         p = self._open_pick
         if p is None:
             return
         t = self._t()
         if what == "grasp":
+            if fruit_id is not None:
+                p["fruit_id"] = int(fruit_id)
             p["grasped"], p["t_grasp"] = True, t
         elif what == "detach":
             p["detached"], p["t_detach"] = True, t

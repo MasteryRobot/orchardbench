@@ -171,7 +171,11 @@ Run `python scripts/grow_tree.py --help` for the full option list.
   section and [PHYSICS.md](PHYSICS.md) for the batching breakdown.
 - **Run metrics** (`--metrics`, automatic with `--auto`) — fps, grasp/pick/place
   success, cycle time, throughput, max pull force, branches snapped, detection
-  precision/recall, saved as JSON.
+  precision/recall, saved as JSON. Picks record the simulation fruit ID once
+  the picker resolves the target at grasp time. A placement requires the fruit
+  to be inside the bucket and below its rim for 0.35 consecutive sim seconds
+  at a bucket-relative speed of at most 0.04 m/s. The picker waits up to 2.5
+  sim seconds after giving the release command.
 
 ---
 

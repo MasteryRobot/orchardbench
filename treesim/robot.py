@@ -50,6 +50,10 @@ _ARM_MOUNT = (0.15, 0.0, 0.31)     # arm base on the chassis top plate, slightly
 _BUCKET_CENTER_X = -0.26           # bucket centre on the top plate (behind the arm)
 _BUCKET_HALF = 0.15                # inner half-width
 _BUCKET_WALL_H = 0.15
+_BUCKET_BASE_Z = _CHASSIS_Z + _CHASSIS[2]
+_BUCKET_FLOOR_THICKNESS = 0.012
+_BUCKET_FLOOR_Z = _BUCKET_BASE_Z + _BUCKET_FLOOR_THICKNESS
+_BUCKET_RIM_Z = _BUCKET_BASE_Z + _BUCKET_WALL_H
 _BUCKET_COLOR = (0.45, 0.32, 0.18)
 
 
@@ -90,11 +94,12 @@ def build_robot(builder: "newton.ModelBuilder", rp: RobotParams) -> dict:
     # collision group -1 and the bucket group 3, so dropped fruit lands and
     # STAYS in it once contacts are on — which --robot enables)
     bcfg = builder.ShapeConfig(density=0.0, mu=0.9, collision_group=3)
-    bx, bz = _BUCKET_CENTER_X, _CHASSIS_Z + _CHASSIS[2]
+    bx, bz = _BUCKET_CENTER_X, _BUCKET_BASE_Z
     hw, wh, wt = _BUCKET_HALF, _BUCKET_WALL_H, 0.012
-    builder.add_shape_box(chassis, xform=wp.transform(p=wp.vec3(bx, 0.0, bz + 0.006),
+    floor_half = _BUCKET_FLOOR_THICKNESS * 0.5
+    builder.add_shape_box(chassis, xform=wp.transform(p=wp.vec3(bx, 0.0, bz + floor_half),
                                                       q=wp.quat_identity()),
-                          hx=hw + wt, hy=hw + wt, hz=0.006, cfg=bcfg, color=_BUCKET_COLOR)
+                          hx=hw + wt, hy=hw + wt, hz=floor_half, cfg=bcfg, color=_BUCKET_COLOR)
     for sx, sy, hxx, hyy in ((1, 0, wt, hw + wt), (-1, 0, wt, hw + wt),
                              (0, 1, hw + wt, wt), (0, -1, hw + wt, wt)):
         builder.add_shape_box(
@@ -483,10 +488,8 @@ class WristCamera:
         self.depth_rgba = wp.empty((n, H, W, 4), dtype=wp.uint8, device=self.depth.device)
 
         # depth-only fruit detector + overlay panel.  Perception state is kept
-        # PER ENV (multi-env autonomy runs a picker on every world); only env 0
-        # draws viewer overlays.  ``n_detect`` = how many envs run detection
-        # each update (1 = classic single-robot autonomy; the host-side
-        # sphere-fit costs ~7 ms per env, so this is the fps dial).
+        # Per-env state. ``n_detect`` controls how many worlds run detection each
+        # update; the host-side sphere fit costs ~7 ms per env.
         self.percept = None
         self.n_detect = 1
         self.highlight = None            # world xyz to crosshair (the pick target)
@@ -546,6 +549,29 @@ class WristCamera:
         rgba[y0:min(y0 + 2, H), x0:x1, :3] = col
         rgba[max(y1 - 2, 0):y1, x0:x1, :3] = col
 
+    def _draw_detection_points(self):
+        viewer = self.viewer
+        if isinstance(viewer, newton.viewer.ViewerNull):
+            return
+        offsets = viewer.world_offsets
+        offsets = offsets.numpy() if offsets is not None else np.zeros((self.num_envs, 3))
+        points, radii = [], []
+        for env, detections in enumerate(self.dets_env):
+            if not viewer._should_render_world(env):
+                continue
+            for detection in detections:
+                points.append(detection.center_world + offsets[env])
+                radii.append(detection.radius + 0.012)
+        if points:
+            viewer.log_points(
+                "fruit detections",
+                wp.array(points, dtype=wp.vec3),
+                radii=wp.array(radii, dtype=wp.float32),
+                colors=wp.full(len(points), wp.vec3(0.1, 1.0, 0.25), dtype=wp.vec3),
+            )
+        else:
+            viewer.log_points("fruit detections", None, hidden=True)
+
     def update(self, state):
         """Render the wrist depth view (host-driven; call from the render loop)."""
         self._frame += 1
@@ -592,9 +618,8 @@ class WristCamera:
             self.depth, depth_range=(0.0, float(self.rp.camera_range)),
             out_buffer=self.depth_rgba)
 
-        # fruit detection (env 0): sphere-fit on the depth image, highlighted
-        # IN THE MAIN VIEWER as green marker spheres at the estimated 3-D
-        # location (sized to the fitted radius)
+        # Sphere-fit each active world's depth image. The 3-D markers follow
+        # the viewer's world filter and display offsets.
         if self.percept is not None:
             # buffer layout is (world_count, camera_count, H, W)
             depth_all = self.depth.numpy()[:, 0]     # (nworld, H, W), one copy
@@ -648,24 +673,7 @@ class WristCamera:
                 self.dets_env[e] = [
                     det for det in dets
                     if np.linalg.norm(selfp - det.center_world, axis=1).min() > 0.20]
-            try:
-                dets0 = self.dets_env[0]
-                if dets0:
-                    n = len(dets0)
-                    pts = wp.array([wp.vec3(*map(float, det.center_world))
-                                    for det in dets0], dtype=wp.vec3)
-                    radii = wp.array([float(det.radius) + 0.012
-                                      for det in dets0], dtype=wp.float32)
-                    # colors MUST be a wp.array: the GL instancer calls
-                    # .numpy() on it (a tuple dies silently AFTER the transform
-                    # upload -> uninitialised BLACK spheres over the apples)
-                    cols = wp.array([wp.vec3(0.1, 1.0, 0.25)] * n, dtype=wp.vec3)
-                    self.viewer.log_points("fruit detections", pts, radii=radii,
-                                           colors=cols)
-                else:
-                    self.viewer.log_points("fruit detections", None, hidden=True)
-            except Exception:
-                pass
+            self._draw_detection_points()
 
         # wrist-depth panel (env 0 only) with the detections circled and the
         # committed pick target crosshaired (picker sets .highlight)
